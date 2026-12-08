@@ -53,6 +53,7 @@ fi""",
 CLAUDE_STUB = """#!/bin/bash
 dir="$(cd "$(dirname "$0")/.." && pwd)"
 echo "claude $*" >> "$dir/calls.log"
+[[ "$1" == "--setting-sources" ]] && shift 2
 if [[ "$1 $2" == "auth status" ]]; then
   echo "key=${ANTHROPIC_API_KEY:-none} path=$PATH stub_dir=${STUB_DIR:-none}" >> "$dir/auth-env"
   echo "{\\"loggedIn\\": $(cat "$dir/claude-logged-in" 2>/dev/null || echo true)}"
@@ -434,6 +435,10 @@ def test_facts_default_to_the_claude_code_login_on_macos(sandbox):
     # …and was asked as the schedule will run it: nothing of this shell's environment.
     (seen,) = (sandbox[0] / "auth-env").read_text().splitlines()
     assert seen == f"key=none path={bindir}:/usr/bin:/bin:/usr/sbin:/sbin stub_dir=none"
+    # …and with no settings files, as the extractor's `--setting-sources ""`, so a
+    # settings.json that puts Claude Code on Bedrock cannot pass for a login.
+    calls = (sandbox[0] / "calls.log").read_text().splitlines()
+    assert "claude --setting-sources  auth status --json" in calls
 
     plist = plistlib.loads((home / "Library" / "LaunchAgents" / FACTS_PLIST).read_bytes())
     assert plist["ProgramArguments"] == [

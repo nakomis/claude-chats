@@ -156,6 +156,8 @@ with open(os.environ.get("STUB_LOG") or os.path.join(stub_dir, "calls.log"), "a"
 path = os.path.join(stub_dir, "mcp-registry.json")
 reg = json.load(open(path)) if os.path.exists(path) else {{}}
 args = sys.argv[1:]
+if args[:2] == ["--setting-sources", ""]:
+    args = args[2:]
 if args[:2] == ["auth", "status"]:
     print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai"}}))
     sys.exit(0)
