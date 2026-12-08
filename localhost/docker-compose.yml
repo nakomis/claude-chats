@@ -15,8 +15,11 @@ services:
     image: pgvector/pgvector:pg17
     container_name: claude-chats-db
     restart: unless-stopped
+    # Loopback only. A bare "5433:5432" publishes on every interface (Docker
+    # Desktop included), which would put every recorded conversation, behind a
+    # well-known password, on whatever network the machine is on.
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     environment:
       POSTGRES_DB: claude_chats
       POSTGRES_USER: claude

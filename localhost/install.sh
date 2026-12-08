@@ -345,11 +345,16 @@ remove_schedule() {
 # the near-empty environment of launchd or systemd, with only claude's own
 # directory added to the PATH (which is what facts.single_machine does), so a
 # claude that needs `node` from beside it is caught here rather than every 15
-# minutes in a log.
+# minutes in a log. And with no settings files, as the extractor passes
+# `--setting-sources ""`: otherwise a machine whose settings.json points Claude
+# Code at Bedrock (CLAUDE_CODE_USE_BEDROCK in its "env") reports logged in here,
+# and every extraction then runs not logged in, or, after a /login, through a
+# different provider from the one the machine is set up for.
 claude_logged_in() {
     local status
     status="$(env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" TMPDIR="${TMPDIR:-/tmp}" \
-        PATH="$(dirname "$1"):/usr/bin:/bin:/usr/sbin:/sbin" "$1" auth status --json 2>/dev/null)" || return 1
+        PATH="$(dirname "$1"):/usr/bin:/bin:/usr/sbin:/sbin" "$1" --setting-sources "" auth status --json 2>/dev/null)" \
+        || return 1
     python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]).get("loggedIn") is True else 1)' \
         "$status" 2>/dev/null
 }
@@ -622,7 +627,9 @@ case "$FACTS_PROVIDER" in
         else
             facts_off "\`claude auth status\` says Claude Code is not logged in to an account (or it
    cannot run from a scheduled job's environment).
-   Log in (run \`claude\`, then /login), then re-run ./install.sh to turn it on."
+   Log in (run \`claude\`, then /login), then re-run ./install.sh to turn it on.
+   If Claude Code here runs on Bedrock through settings.json, it has no account
+   login for this to use: pick FACTS_PROVIDER=bedrock (or off) instead."
         fi
         ;;
     anthropic)

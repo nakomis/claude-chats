@@ -72,6 +72,19 @@ def test_one_schema_and_compose_uses_it():
     assert "../init.sql:/docker-entrypoint-initdb.d/init.sql" in compose
 
 
+def test_postgres_is_published_on_loopback_only():
+    # Every recorded conversation is in there, behind a well-known password.
+    compose = (LOCALHOST / "docker-compose.yml").read_text()
+    published = [line.strip() for line in compose.splitlines() if line.strip().startswith('- "') and ":543" in line]
+    assert published == ['- "127.0.0.1:5433:5432"']
+
+
+def test_the_login_check_ignores_settings_files_as_the_extractor_does():
+    text = (LOCALHOST / "install.sh").read_text()
+    assert '"$1" --setting-sources "" auth status --json' in text
+    assert '"--setting-sources", ""' in (ROOT / "facts" / "claude_code.py").read_text()
+
+
 def test_install_sh_uses_the_shared_packages():
     text = (LOCALHOST / "install.sh").read_text()
     assert 'HOOK_DIR="${ROOT_DIR}/hook"' in text
