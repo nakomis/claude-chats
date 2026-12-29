@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""cresume: bring Claude Code sessions back after a crash or restart.
+
+    cresume              list the dead sessions, then ask which to resume
+    cresume -n           list them and change nothing
+    cresume -y           resume all of them without asking
+
+After a restart, Terminal reopens each window with its old text and a fresh
+shell. This finds the windows where Claude was running when the Mac went down,
+works out which session each one was, and types `claude --resume <id>` into it.
+
+A window counts as a dead session only if Claude's input box is the last thing
+above Terminal's "[Restored ...]" line, and nothing has been typed since.
+
+Window titles are often just "claude · resume", so a session is identified by
+comparing the text in the window with the transcripts in ~/.claude/projects.
+If no transcript clearly matches, the window is listed but left alone.
+
+Options:
+    -n, --dry-run      list only
+    -y, --yes          don't ask
+    -d, --delay SECS   pause between windows (default 3), as they all start
+                       their MCP servers at once
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+
+SHINGLE = 6         # words in a row that must match
+MIN_HITS = 8        # matching runs needed before a session is believed
+MIN_LEAD = 1.5      # and how far ahead of the runner-up it must be
+
+RESTORED = re.compile(r"^\s*\[Restored .+\]\s*$")
+RULE = re.compile(r"^\s*─{20,}")
+PROMPT = re.compile(r"^\s*❯(.*)$")
+# What a new shell prints by itself: the login banner and a bare prompt, which
+# may follow zsh's partial-line mark (a lone %) on the same line.
+FRESH_SHELL = re.compile(r"^\s*(Last login: .*|%?\s*(\S+@\S+ [^%$#]*[%$#])?)\s*$")
+MODES = {
+    "bypass permissions on": "bypassPermissions",
+    "auto mode on": "auto",
+    "accept edits on": "acceptEdits",
+    "plan mode on": "plan",
+}
+
+LIST_TABS = """
+const out = [];
+for (const w of Application('Terminal').windows()) {
+  let tabs; try { tabs = w.tabs(); } catch (e) { continue; }
+  for (const t of tabs) {
+    try {
+      out.push({tty: t.tty(), busy: t.busy(), processes: t.processes(), history: t.history() || ''});
+    } catch (e) {}
+  }
+}
+JSON.stringify(out);
+"""
+
+TYPE_IN_TAB = """
+on run argv
+  tell application "Terminal"
+    repeat with w in windows
+      try
+        repeat with t in tabs of w
+          if tty of t is item 1 of argv then
+            if busy of t then return "busy"
+            do script (item 2 of argv) in t
+            return "ok"
+          end if
+        end repeat
+      end try
+    end repeat
+  end tell
+  return "gone"
+end run
+"""
+
+
+def words(text):
+    return re.findall(r"[^\W_]+", text.lower())
+
+
+def shingles(text):
+    w = words(text)
+    return {hash(tuple(w[i:i + SHINGLE])) for i in range(len(w) - SHINGLE + 1)}
+
+
+def parse_window(history):
+    """Return {text, mode, draft} if this is a dead Claude session, else None."""
+    lines = history.rstrip().split("\n")
+    marks = [i for i, line in enumerate(lines) if RESTORED.match(line)]
+    if not marks:
+        return None
+    last = marks[-1]
+    if not all(FRESH_SHELL.match(line) for line in lines[last + 1:]):
+        return None
+
+    start = marks[-2] + 1 if len(marks) > 1 else 0
+    before = lines[start:last]
+    # Claude's input box: rule, prompt (perhaps several lines), rule, footer.
+    rules = [i for i, line in enumerate(before) if RULE.match(line)]
+    if len(rules) < 2:
+        return None
+    top, bottom = rules[-2], rules[-1]
+    footer = before[bottom + 1:]
+    if len([line for line in footer if line.strip()]) > 6:
+        return None     # Claude had already exited; other output followed
+    if any(FRESH_SHELL.match(line) and line.strip() for line in footer):
+        return None
+    box = before[top + 1:bottom]
+    first = PROMPT.match(box[0]) if box else None
+    if not first:
+        return None
+
+    draft = " ".join(s.strip() for s in [first.group(1), *box[1:]] if s.strip())
+    status = " ".join(footer)
+    mode = next((m for label, m in MODES.items() if label in status), None)
+    return {"text": "\n".join(before[:top]), "mode": mode, "draft": draft}
+
+
+def message_text(entry):
+    """The words a transcript entry puts on screen, ignoring tool output."""
+    if entry.get("type") == "system":
+        content = entry.get("content")
+        return content if isinstance(content, str) else ""
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or []
+                     if isinstance(b, dict) and b.get("type") == "text")
+
+
+def session_dir(cwds, project):
+    """The folder to resume in, given the cwds a transcript mentions.
+
+    `claude --resume` looks in the project directory named after the current
+    folder, so that's the folder to find. Sessions copied from another Mac
+    record its home directory, so try those paths under this one too.
+    """
+    here = [re.sub(r"^/Users/[^/]+", str(Path.home()), c) for c in cwds]
+    for c in [*cwds, *here]:
+        if re.sub(r"[^A-Za-z0-9]", "-", c) == project:
+            if not os.path.isdir(c) and "/.claude/worktrees/" in c:
+                # The worktree has gone; its repository can still resume it.
+                return c.split("/.claude/worktrees/")[0]
+            return c
+    return None
+
+
+def scan_transcript(path, wanted):
+    """Return (shingles from `wanted` found in it, session info)."""
+    found, cwds, title, ai_title = set(), {}, None, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            head = line[:400]
+            is_title = '"custom-title"' in head or '"ai-title"' in head
+            if not is_title and '"parentUuid"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue        # a crash can cut the last line short
+            kind = e.get("type")
+            if kind == "custom-title":
+                title = e.get("customTitle") or title
+            elif kind == "ai-title":
+                ai_title = e.get("aiTitle") or ai_title
+            elif kind in ("user", "assistant", "system"):
+                if e.get("cwd"):
+                    cwds[e["cwd"]] = True
+                if not e.get("isSidechain"):
+                    found |= shingles(message_text(e)) & wanted
+    return found, {"id": path.stem, "cwd": session_dir(cwds, path.parent.name), "title": title or ai_title or "(untitled)"}
+
+
+def best_match(wanted, scanned):
+    """Pick the session sharing most text, or None if it isn't clear-cut."""
+    ranked = sorted(((len(found & wanted), info) for found, info in scanned),
+                    key=lambda r: r[0], reverse=True)
+    if not ranked or ranked[0][0] < MIN_HITS:
+        return None
+    if len(ranked) > 1 and ranked[0][0] < MIN_LEAD * ranked[1][0]:
+        return None
+    return ranked[0][1]
+
+
+def live_sessions():
+    ids = set()
+    for f in (CLAUDE_DIR / "sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            os.kill(int(d["pid"]), 0)
+            ids.add(d["sessionId"])
+        except (OSError, ValueError, KeyError):
+            pass
+    return ids
+
+
+def resume_command(session, mode):
+    cmd = f"cd {shlex.quote(session['cwd'])} && claude --resume {session['id']}"
+    return cmd + (f" --permission-mode {mode}" if mode else "")
+
+
+def list_tabs():
+    r = subprocess.run(["osascript", "-l", "JavaScript", "-e", LIST_TABS],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"Couldn't read Terminal's windows: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+def dead_window(tab):
+    if tab["busy"] or any(p.lstrip("-") not in ("login", "zsh", "bash") for p in tab["processes"]):
+        return None
+    return parse_window(tab["history"])
+
+
+def plan(tabs):
+    """Return (windows to resume, [(tty, why not), ...])."""
+    dead = [dict(w, tty=t["tty"]) for t in tabs for w in [dead_window(t)] if w]
+    if not dead:
+        return [], []
+    for w in dead:
+        w["wanted"] = shingles(w["text"])
+    wanted = set().union(*(w["wanted"] for w in dead))
+    scanned = [scan_transcript(p, wanted) for p in (CLAUDE_DIR / "projects").glob("*/*.jsonl")]
+
+    ready, skipped, taken = [], [], live_sessions()
+    for w in dead:
+        s = best_match(w["wanted"], scanned)
+        if not s:
+            skipped.append((w["tty"], "no transcript clearly matches"))
+        elif s["id"] in taken:
+            skipped.append((w["tty"], f"{s['title']}: already open in another window"))
+        elif not s["cwd"] or not os.path.isdir(s["cwd"]):
+            skipped.append((w["tty"], f"{s['title']}: its folder no longer exists"))
+        else:
+            taken.add(s["id"])
+            ready.append(dict(w, session=s))
+    return ready, skipped
+
+
+def choose(answer, count):
+    """'y' means all; otherwise numbers and ranges such as '1,3-5'."""
+    answer = answer.strip().lower()
+    if answer in ("y", "yes", "a", "all"):
+        return list(range(count))
+    picked = set()
+    for part in filter(None, re.split(r"[,\s]+", answer)):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            return []
+        picked.update(range(int(m[1]), int(m[2] or m[1]) + 1))
+    return sorted(i - 1 for i in picked if 1 <= i <= count)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-n", "--dry-run", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("-y", "--yes", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("-d", "--delay", type=float, default=3, help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    ready, skipped = plan(list_tabs())
+    for i, w in enumerate(ready, 1):
+        s = w["session"]
+        print(f"{i:3}  {s['title'][:44]:44}  {w['mode'] or 'default':17}  "
+              f"{s['cwd'].replace(str(Path.home()), '~', 1)}")
+        if w["draft"]:
+            print(f"       unsent text: {w['draft'][:90]}")
+    for tty, why in skipped:
+        print(f"  -  {tty.replace('/dev/', '')}: skipped, {why}")
+    if not ready:
+        print("No sessions to resume.")
+        return
+    if args.dry_run:
+        return
+    if args.yes:
+        picked = list(range(len(ready)))
+    else:
+        try:
+            picked = choose(input(f"\nResume all {len(ready)}? [y / numbers such as 1,3-5 / N] "), len(ready))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+    for n, i in enumerate(picked):
+        if n:
+            time.sleep(args.delay)
+        w = ready[i]
+        # Look again: you may have typed in the window since it was listed.
+        now = next((t for t in list_tabs() if t["tty"] == w["tty"]), None)
+        if not now or not dead_window(now):
+            print(f"{w['session']['title']}: window has changed, left alone")
+            continue
+        r = subprocess.run(["osascript", "-", w["tty"], resume_command(w["session"], w["mode"])],
+                           input=TYPE_IN_TAB, capture_output=True, text=True)
+        ok = r.stdout.strip() == "ok"
+        print(f"{w['session']['title']}: {'resumed' if ok else 'failed, ' + (r.stderr or r.stdout).strip()}")
+
+
+if __name__ == "__main__":
+    main()
